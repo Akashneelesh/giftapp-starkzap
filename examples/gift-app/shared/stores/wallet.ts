@@ -63,7 +63,7 @@ export const useWalletStore = create<WalletState>((set, get) => ({
       const onboard = await sdk.onboard({
         strategy: OnboardStrategy.Cartridge,
         deploy: "never",
-        feeMode: "sponsored",
+        feeMode: "user_pays",
         cartridge: {
           policies: [{ target: STRK_CONTRACT, method: "transfer" }],
         },
