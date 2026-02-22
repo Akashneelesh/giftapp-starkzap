@@ -1,8 +1,15 @@
 import "dotenv/config";
+import crypto from "node:crypto";
+// Polyfill globalThis.crypto for jose (resolves to webapi build in some setups)
+if (!globalThis.crypto) {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (globalThis as any).crypto = crypto;
+}
 import express from "express";
 import cors from "cors";
 import fs from "fs";
 import { PrivyClient } from "@privy-io/node";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 
 const PRIVY_APP_ID = process.env.PRIVY_APP_ID!;
 const PRIVY_APP_SECRET = process.env.PRIVY_APP_SECRET!;
@@ -46,6 +53,37 @@ const saveData = () =>
     JSON.stringify(Object.fromEntries(users), null, 2)
   );
 
+// Simple email-based registration endpoint for the web example.
+// This keeps the example flow auth-free while still reusing wallet persistence.
+app.post("/api/user/register", async (req, res) => {
+  const email = String(req.body?.email || "")
+    .trim()
+    .toLowerCase();
+  if (!email) {
+    return res.status(400).json({ error: "email required" });
+  }
+
+  const existing = users.get(email);
+  if (existing) {
+    return res.json({ isNew: false, wallet: existing.privyWallet });
+  }
+
+  try {
+    const wallet = await privy.wallets().create({ chain_type: "starknet" });
+    const privyWallet = {
+      id: wallet.id,
+      address: wallet.address,
+      publicKey: wallet.public_key as string,
+    };
+    users.set(email, { privyWallet, accounts: {} });
+    saveData();
+    return res.json({ isNew: true, wallet: privyWallet });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
 // Verify Privy access token
 async function auth(
   req: express.Request,
@@ -56,9 +94,15 @@ async function auth(
   if (!token) return res.status(401).json({ error: "Missing token" });
 
   try {
-    const claims = await privy.utils().auth().verifyAccessToken(token);
+    const jwks = createRemoteJWKSet(
+      new URL(`https://api.privy.io/v1/apps/${PRIVY_APP_ID}/jwks.json`)
+    );
+    const { payload } = await jwtVerify(token, jwks, {
+      issuer: "privy.io",
+      audience: PRIVY_APP_ID,
+    });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (req as any).userId = claims.user_id;
+    (req as any).userId = payload.sub;
     next();
   } catch {
     res.status(401).json({ error: "Invalid token" });
@@ -137,11 +181,21 @@ app.post("/api/wallet/set-deployed", auth, async (req, res) => {
   res.json({ success: true, accounts: user.accounts });
 });
 
-// Sign a hash
-app.post("/api/wallet/sign", async (req, res) => {
+// Sign a hash (authenticated — user must own the wallet)
+app.post("/api/wallet/sign", auth, async (req, res) => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const userId = (req as any).userId;
   const { walletId, hash } = req.body;
   if (!walletId || !hash)
     return res.status(400).json({ error: "walletId and hash required" });
+
+  // Verify the requesting user owns this wallet
+  const user = users.get(userId);
+  if (!user || user.privyWallet.id !== walletId) {
+    return res
+      .status(403)
+      .json({ error: "Wallet does not belong to this user" });
+  }
 
   try {
     const result = await privy
